@@ -1,4 +1,4 @@
-# Audio Workbench v0.2
+# Audio Workbench v0.3
 
 Ein bewusst kleiner, lokaler Prototyp für die geplante Audio-Analyse-Workbench.
 Die Aufnahme kommt zunächst immer von außen, etwa vom Diktiergerät, Smartphone,
@@ -104,6 +104,44 @@ Verschlüsselung.
 9. gekapselte Adapter für Silero VAD, sherpa-Diarisierung, YAMNet und whisper.cpp
 10. Bibliothek mit 50 Aufnahmen pro Seite, Mehrfachimport, Tags, Datums-/Statusfiltern und Sortierung
 11. Lokale Volltextsuche in Dateinamen, Transkripten, Tags und Geräuschklassen mit Zeitstempel-Treffern
+12. Zeitbereiche mit Notizen merken, wiederholt abspielen und als WAV oder Transkript exportieren
+13. Transkriptsegmente korrigieren und erkannte Sprecher pro Aufnahme benennen
+
+## Bereiche merken und exportieren
+
+Öffne eine Aufnahme und ziehe auf der Waveform über den gewünschten Bereich.
+Alternativ kannst du Start und Ende an der aktuellen Abspielposition setzen oder
+als Sekunden, `Min:Sek` oder `Std:Min:Sek` eingeben. „Bereich abspielen“ stoppt
+am Ende der Auswahl; „Wiederholen“ startet ihn dort erneut. Eine Notiz speichert
+den Bereich dauerhaft in der Merkliste. Gespeicherte Bereiche lassen sich
+abspielen, bearbeiten und löschen.
+
+Der WAV-Download enthält nur die ausgewählten Frames der normalisierten
+16-kHz-Mono-Arbeitskopie. Transkripte lassen sich vollständig oder für den
+ausgewählten Bereich als TXT, SRT oder VTT herunterladen. SRT/VTT-Zeiten eines
+Auszugs beginnen bei 0:00 und passen damit zum exportierten Clip. Für
+Transkript-Downloads muss zuvor ein Whisper-Ergebnis mit zeitbezogenen Segmenten
+vorliegen. Die Auswahl übernimmt ganze Transkriptsegmente, die den Bereich
+überlappen; ein einzelnes Segment wird nicht wortgenau zugeschnitten.
+
+## Transkripte korrigieren und Sprecher benennen
+
+Im Transkript kann jedes Segment über „Korrigieren“ bearbeitet werden. Leerer
+Text entfernt ein falsch erkanntes Segment aus dem Export. Sobald du ein
+Segment änderst, speichert die App eine eigene, bearbeitbare Fassung des
+gesamten Transkripts. Die ursprüngliche Whisper-Ausgabe bleibt unverändert.
+Die korrigierte Fassung erscheint in der Ansicht, der Konversation, der Suche
+und in TXT-, SRT- und VTT-Downloads. Ein erneuter Whisper-Lauf ersetzt nur das
+generierte Ergebnis; die Korrekturen bleiben aktiv. Wenn sich die neue Ausgabe
+unterscheidet, zeigt die Transkriptansicht einen Hinweis zum Prüfen.
+
+Wenn die Sprecheranalyse verfügbar ist, kannst du unter „Sprecher benennen“
+jedem erkannten Label einen Namen geben. Diese Namen erscheinen in der
+Konversation, der Sprecheransicht und vor den zugeordneten Zeilen im Export.
+Eine leere Eingabe entfernt den Namen. Die Namen bleiben nach einem erneuten
+Analyzer-Lauf gespeichert; prüfe danach die Zuordnung, falls das Modell die
+Sprecherlabels anders vergeben hat. Korrekturen und Namen liegen in eigenen
+SQLite-Tabellen und ändern keine Analyzer-Ergebnisse.
 
 ## Große Sammlungen und lange Aufnahmen
 
@@ -169,3 +207,38 @@ Umgebungsvariable vorgetäuscht werden.
 Der entscheidende Vertrag bleibt gleich: normalisierte WAV hinein, JSON mit
 Zeitsegmenten, Labels und Metadaten heraus. Ein Modul kann damit später ohne
 Umbau der UI in einen eigenen Worker oder Container verschoben werden.
+
+
+## Gemini Transcribe auf dem Raspberry Pi
+
+`AUDIO_WORKBENCH_TRANSCRIPTION_PROVIDER=gemini` ersetzt die lokale Whisper-Ausführung
+durch die dedizierte `gemini-3.5-transcribe` API (gleicher Modellname wie Stimmraum).
+`AUDIO_WORKBENCH_GEMINI_API_KEY_FILE` verweist auf eine geschützte Datei außerhalb
+des Repositories mit dem reinen API-Key; alternativ wird `GEMINI_API_KEY` gelesen.
+Die systemd-Konfiguration enthält nur den Dateipfad, keinen Schlüssel.
+
+Audio wird weiterhin sequentiell in Blöcken von 300 Sekunden mit Kontext verarbeitet.
+Der Adapter lädt Audio zu Google hoch und verwendet die Interactions API.
+Nach jeder Anfrage fordert er die Löschung des Uploads an. Fehlt bei mindestens
+einem Block die Löschbestätigung, zeigt die Aufnahmeansicht einen Hinweis.
+Der Adapter gruppiert die Wörter anhand ihrer Zeitstempel zu kurzen
+Sprechabschnitten und behält die Sprecherlabels.
+Bei API-, Quoten- oder Zeitstempelfehlern scheitert der Job sichtbar; es gibt weder
+einen lokalen Modell-Fallback noch automatische Wiederholungsversuche.
+
+Die historische Analyzer-ID `whisper_cpp` bleibt für Suche, Korrekturen und
+Transkript-Downloads erhalten. Anzeigename und Ergebnis-Metadaten nennen Gemini.
+
+Native Sprecherlabels werden beim Lesen des wirksamen Transkripts als
+Sprecher-Zeitbereiche bereitgestellt. Damit funktionieren die vorhandene
+Chatansicht, Sprecherbenennung und benannte TXT-/SRT-/VTT-Exporte auch ohne
+separaten lokalen Diarisierungsjob. Vorhandene Aufnahmen profitieren direkt;
+es werden weder Ergebnisse umgeschrieben noch zusätzliche API-Aufrufe ausgelöst.
+Transkriptkorrekturen behalten ihre eigene Sprecherzuordnung auch dann, wenn
+eine neuere Analyse vorliegt. Überlappende Stimmen werden ihrem ursprünglichen
+Transkriptsegment zugeordnet, statt über zeitliche Überlappung neu geschätzt.
+
+Gemini vergibt Sprecherlabels pro API-Aufruf. Bei blockweiser Analyse sind sie
+deshalb als `block_N/label` getrennt und werden als „Block N · Sprecher M“
+angezeigt. Eine Wiedererkennung über Block- oder Aufnahmegrenzen wird daraus
+nicht abgeleitet; Namen können pro Block vergeben werden.

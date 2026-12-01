@@ -87,6 +87,25 @@ lokalen Rechner gedacht, ohne Authentifizierung.
   Whisper kann bei Geräuschen oder Stille Text halluzinieren. Die Energie-VAD
   ist kein zuverlässiger Sprachdetektor.
 
+## YAMNet-Verläufe
+
+YAMNet hat 521 AudioSet-Klassen. Der Adapter wertet je nach Backend Fenster
+von 0,96 bis 0,975 Sekunden mit etwa 0,48 Sekunden Schrittweite aus. Für die
+Ereignisübersicht zählen nur die jeweils fünf stärksten Klassen eines Fensters,
+wenn ihre Konfidenz mindestens 20 % erreicht. Die Aktivzeit addiert eine
+Schrittweite je Treffer; so wird die 50-%-Überlappung nicht doppelt gezählt.
+Die Werte sind Modellkonfidenzen, keine kalibrierten Wahrscheinlichkeiten.
+
+Eine halbe Stunde ergibt ungefähr 3.700 Schritte, zwei Stunden ungefähr
+14.800. Eine vollständige Float32-Matrix mit allen 521 Klassen läge für zwei
+Stunden bei rund 31 MB. Gespeichert werden nur Zeitpositionen und bis zu fünf
+Treffer je Schritt. Lange Aufnahmen nutzen weiterhin fünfminütige Analyseblöcke
+mit Kontext; die Schrittwerte werden nach der Analyse zusammengeführt. Die
+Detailansicht zeigt die aktivsten 30 Klassen im Verlauf. Ihre Zeitfensterwahl
+zoomt Waveform und Klassenverlauf gemeinsam; Klicks starten die Wiedergabe an
+der gewählten Zeit. Bereits gespeicherte Ergebnisse ohne Schrittwerte brauchen
+einen erneuten YAMNet-Lauf für diese Ansicht.
+
 ## Modelle: vorhandene Adapter zuerst
 
 Silero für Sprachaktivität, Whisper für Sprache und YAMNet mit 521 AudioSet-

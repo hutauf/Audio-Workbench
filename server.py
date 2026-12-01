@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audio Workbench v0.1, a deliberately small local-only prototype.
+"""Audio Workbench v0.3, a deliberately small local-only prototype.
 
 The server uses only Python's standard library. NumPy is optional and enables
 the richer waveform and spectrogram calculation. FFmpeg is used to turn any
@@ -29,6 +29,8 @@ from typing import Any, Callable
 from urllib.parse import unquote, urlparse, parse_qs
 
 import library
+import moments
+import reviews
 from audio_views import audio_profile, waveform_and_spectrogram, energy_levels
 
 ROOT = Path(__file__).resolve().parent
@@ -111,6 +113,33 @@ def init_db() -> None:
                 payload_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 UNIQUE(recording_id, analyzer_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id TEXT PRIMARY KEY,
+                recording_id TEXT NOT NULL,
+                start REAL NOT NULL,
+                end REAL NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS bookmarks_recording_time
+                ON bookmarks(recording_id, start, id);
+
+            CREATE TABLE IF NOT EXISTS transcript_reviews (
+                recording_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                source_hash TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS speaker_names (
+                recording_id TEXT NOT NULL,
+                speaker_label TEXT NOT NULL,
+                friendly_name TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(recording_id, speaker_label)
             );
             """
         )
@@ -343,7 +372,19 @@ def register_configured_optional_analyzers() -> None:
         }
 
     whisper_model = os.environ.get("AUDIO_WORKBENCH_WHISPER_MODEL")
-    if whisper_model:
+    provider = os.environ.get("AUDIO_WORKBENCH_TRANSCRIPTION_PROVIDER", "whisper_cpp")
+    if provider == "gemini":
+        from gemini_transcribe import GeminiTranscribeAnalyzer
+        gemini = GeminiTranscribeAnalyzer()
+        # Keep the existing transcript ID for review edits, search and downloads.
+        ANALYZERS["whisper_cpp"] = {
+            "name": "Transkript / Gemini Transcribe",
+            "description": "Überträgt Audio zur Transkription an Google",
+            "technology": "Gemini 3.5 Transcribe API",
+            "state": "ready",
+            "run": gemini.analyze,
+        }
+    elif whisper_model:
         from analyzers.whisper_cpp import WhisperCppAnalyzer
 
         whisper = WhisperCppAnalyzer(
@@ -431,7 +472,11 @@ def save_result(recording_id: str, analyzer_id: str, payload: dict[str, Any]) ->
              created_at = excluded.created_at""",
         (result_id, recording_id, analyzer_id, payload.get("type", "generic"), json.dumps(payload, ensure_ascii=False), now_iso()),
         )
-        library.index_result(conn, recording_id, analyzer_id, payload)
+        if analyzer_id == "whisper_cpp":
+            effective, _ = reviews.transcript_state(conn, recording_id)
+            library.index_result(conn, recording_id, analyzer_id, effective or payload)
+        else:
+            library.index_result(conn, recording_id, analyzer_id, payload)
 
 
 def process_recording(recording_id: str) -> None:
@@ -509,6 +554,8 @@ def public_recording(row: sqlite3.Row) -> dict[str, Any]:
             {
                 "id": job["id"],
                 "analyzer_id": job["analyzer_id"],
+                "name": ANALYZERS.get(job["analyzer_id"], {}).get("name", job["analyzer_id"]),
+                "description": ANALYZERS.get(job["analyzer_id"], {}).get("description", ""),
                 "status": job["status"],
                 "progress": job["progress"],
                 "message": job["message"],
@@ -534,7 +581,27 @@ def detail_recording(recording_id: str) -> dict[str, Any]:
     item = public_recording(row)
     item["audio_url"] = f"/media/{recording_id}/audio"
     item["results"] = payloads
+    with DB_LOCK, connect_db() as conn:
+        transcript, item["transcript_review"] = reviews.transcript_state(conn, recording_id)
+        item["speaker_names"] = reviews.speaker_names(conn, recording_id)
+        diarization = reviews.diarization_state(conn, recording_id, transcript)
+    if diarization and diarization.get("derived_from") == "whisper_cpp":
+        # A read-only projection also makes existing native transcripts immediately usable.
+        item["results"] = [entry for entry in payloads if entry["analyzer_id"] != "diarization"] + [{
+            "analyzer_id": "diarization", "result_type": "timeline", "payload": diarization,
+        }]
+        item["jobs"] = [job for job in item["jobs"] if job["analyzer_id"] != "diarization"] + [{
+            "id": "transcript-speakers-" + recording_id, "analyzer_id": "diarization",
+            "name": "Sprecher / Gemini Transcribe" if diarization["method"] == "gemini_transcribe" else "Sprecher / Transkript",
+            "description": "Sprecherlabels und Zeitbereiche aus dem Transkript",
+            "status": "done", "progress": 100, "message": "Aus vorhandenem Transkript",
+            "error": None, "derived_from": "whisper_cpp",
+        }]
     item["tags"] = [r['tag'] for r in fetch_all('SELECT tag FROM recording_tags WHERE recording_id=? ORDER BY tag', (recording_id,))]
+    item["bookmarks"] = [dict(r) for r in fetch_all(
+        'SELECT id,start,end,note,created_at,updated_at FROM bookmarks WHERE recording_id=? ORDER BY start,id',
+        (recording_id,),
+    )]
     item["file_modified_at"] = row["file_modified_at"]
     return item
 
@@ -590,7 +657,7 @@ def read_file_range(path: Path, handler: BaseHTTPRequestHandler) -> None:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "AudioWorkbench/0.2"
+    server_version = "AudioWorkbench/0.3"
 
     def log_message(self, format: str, *args: Any) -> None:
         print(f"[{self.log_date_time_string()}] {format % args}")
@@ -606,6 +673,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_error_json(self, status: HTTPStatus, message: str) -> None:
         self.send_json({"error": message}, status)
+
+    def read_json_body(self, maximum: int = 8192) -> Any:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValueError("Ungültige Anfragegröße.") from exc
+        if not 0 < length <= maximum:
+            raise ValueError("Ungültige Anfragegröße.")
+        try:
+            return json.loads(self.rfile.read(length))
+        except json.JSONDecodeError as exc:
+            raise ValueError("Ungültiges JSON.") from exc
+
+    def send_download(self, data: bytes, content_type: str, filename: str) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -629,6 +718,68 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(page)
             if path == "/api/tags":
                 return self.send_json([dict(r) for r in fetch_all('SELECT tag,count(*) AS count FROM recording_tags GROUP BY tag ORDER BY tag LIMIT 500')])
+            match = re.fullmatch(r"/api/recordings/([a-f0-9]+)/bookmarks", path)
+            if match:
+                recording_row(match.group(1))
+                return self.send_json([dict(r) for r in fetch_all(
+                    'SELECT id,start,end,note,created_at,updated_at FROM bookmarks WHERE recording_id=? ORDER BY start,id',
+                    (match.group(1),),
+                )])
+            match = re.fullmatch(r"/api/recordings/([a-f0-9]+)/transcript", path)
+            if match:
+                recording_id = match.group(1)
+                recording = recording_row(recording_id)
+                query = parse_qs(parsed.query)
+                fmt = query.get("format", ["txt"])[0]
+                if fmt not in ("txt", "srt", "vtt"):
+                    raise ValueError("Unbekanntes Transkriptformat.")
+                with DB_LOCK, connect_db() as conn:
+                    transcript, _ = reviews.transcript_state(conn, recording_id)
+                    names = reviews.speaker_names(conn, recording_id)
+                    diarization = reviews.diarization_state(conn, recording_id, transcript)
+                    speaker_events = diarization.get("events", []) if diarization else []
+                if transcript is None:
+                    return self.send_error_json(HTTPStatus.CONFLICT, "Für diese Aufnahme liegt noch kein Transkript vor.")
+                selected = None
+                if "start" in query or "end" in query:
+                    if "start" not in query or "end" not in query or recording["duration"] is None:
+                        raise ValueError("Für einen Auszug werden Start und Ende benötigt.")
+                    selected = moments.validate_range(query["start"][0], query["end"][0], recording["duration"])
+                content = moments.transcript_export(transcript, fmt, selected, speaker_events, names)
+                mime = {"txt": "text/plain", "srt": "application/x-subrip", "vtt": "text/vtt"}[fmt]
+                name = f"aufnahme-{recording_id[:8]}-transkript" + ("-auswahl" if selected else "") + f".{fmt}"
+                return self.send_download(content.encode("utf-8"), f"{mime}; charset=utf-8", name)
+            match = re.fullmatch(r"/api/recordings/([a-f0-9]+)/clip", path)
+            if match:
+                recording_id = match.group(1)
+                recording = recording_row(recording_id)
+                if recording["duration"] is None or not recording["normalized_path"]:
+                    return self.send_error_json(HTTPStatus.CONFLICT, "Die Arbeitskopie ist noch nicht fertig.")
+                query = parse_qs(parsed.query)
+                if "start" not in query or "end" not in query:
+                    raise ValueError("Für einen Audioclip werden Start und Ende benötigt.")
+                start, end = moments.validate_range(query["start"][0], query["end"][0], recording["duration"])
+                normalized = Path(recording["normalized_path"])
+                header, first, last, frame_size = moments.clip_headers(normalized, start, end)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(header) + (last - first) * frame_size))
+                self.send_header("Content-Disposition", f'attachment; filename="aufnahme-{recording_id[:8]}-auswahl.wav"')
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                with wave.open(str(normalized), "rb") as source:
+                    source.setpos(first)
+                    try:
+                        self.wfile.write(header)
+                        remaining = last - first
+                        while remaining:
+                            frames = min(65536, remaining)
+                            self.wfile.write(source.readframes(frames))
+                            remaining -= frames
+                    except ConnectionError:
+                        return  # A cancelled download does not affect the recording.
+                return
             match = re.fullmatch(r"/api/recordings/([a-f0-9]+)/visualization", path)
             if match:
                 row = recording_row(match.group(1))
@@ -679,6 +830,28 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+
+        match = re.fullmatch(r"/api/recordings/([a-f0-9]+)/bookmarks", path)
+        if match:
+            try:
+                recording_id = match.group(1)
+                recording = recording_row(recording_id)
+                if recording["duration"] is None:
+                    return self.send_error_json(HTTPStatus.CONFLICT, "Die Aufnahme ist noch nicht bereit.")
+                start, end, note = moments.validate_bookmark(self.read_json_body(), recording["duration"])
+                bookmark_id = uuid.uuid4().hex
+                timestamp = now_iso()
+                with DB_LOCK, connect_db() as conn:
+                    conn.execute(
+                        "INSERT INTO bookmarks(id,recording_id,start,end,note,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                        (bookmark_id, recording_id, start, end, note, timestamp, timestamp),
+                    )
+                return self.send_json({"id": bookmark_id, "start": start, "end": end, "note": note,
+                                       "created_at": timestamp, "updated_at": timestamp}, HTTPStatus.CREATED)
+            except KeyError:
+                return self.send_error_json(HTTPStatus.NOT_FOUND, "Aufnahme nicht gefunden")
+            except ValueError as exc:
+                return self.send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
 
         match = re.fullmatch(r"/api/recordings/([a-f0-9]+)/tags", path)
         if match:
@@ -775,6 +948,76 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             return self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, str(exc))
 
+    def do_PUT(self) -> None:
+        path = unquote(urlparse(self.path).path)
+        match = re.fullmatch(r"/api/recordings/([a-f0-9]+)/transcript/edit", path)
+        if match:
+            try:
+                recording_id = match.group(1)
+                recording_row(recording_id)
+                body = self.read_json_body()
+                with DB_LOCK, connect_db() as conn:
+                    saved = reviews.edit_segment(conn, recording_id, body, now_iso())
+                return self.send_json(saved)
+            except KeyError:
+                return self.send_error_json(HTTPStatus.NOT_FOUND, "Aufnahme nicht gefunden")
+            except LookupError as exc:
+                return self.send_error_json(HTTPStatus.CONFLICT, str(exc))
+            except ValueError as exc:
+                return self.send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+
+        match = re.fullmatch(r"/api/recordings/([a-f0-9]+)/speaker-names", path)
+        if match:
+            try:
+                recording_id = match.group(1)
+                recording_row(recording_id)
+                body = self.read_json_body()
+                with DB_LOCK, connect_db() as conn:
+                    names = reviews.save_speaker_name(conn, recording_id, body, now_iso())
+                return self.send_json({"speaker_names": names})
+            except KeyError:
+                return self.send_error_json(HTTPStatus.NOT_FOUND, "Aufnahme nicht gefunden")
+            except LookupError as exc:
+                return self.send_error_json(HTTPStatus.CONFLICT, str(exc))
+            except ValueError as exc:
+                return self.send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+
+        match = re.fullmatch(r"/api/recordings/([a-f0-9]+)/bookmarks/([a-f0-9]{32})", path)
+        if not match:
+            return self.send_error_json(HTTPStatus.NOT_FOUND, "Nicht gefunden")
+        try:
+            recording_id, bookmark_id = match.groups()
+            recording = recording_row(recording_id)
+            if recording["duration"] is None:
+                return self.send_error_json(HTTPStatus.CONFLICT, "Die Aufnahme ist noch nicht bereit.")
+            start, end, note = moments.validate_bookmark(self.read_json_body(), recording["duration"])
+            timestamp = now_iso()
+            with DB_LOCK, connect_db() as conn:
+                cursor = conn.execute(
+                    "UPDATE bookmarks SET start=?,end=?,note=?,updated_at=? WHERE id=? AND recording_id=?",
+                    (start, end, note, timestamp, bookmark_id, recording_id),
+                )
+            if not cursor.rowcount:
+                return self.send_error_json(HTTPStatus.NOT_FOUND, "Merkliste-Eintrag nicht gefunden")
+            return self.send_json({"id": bookmark_id, "start": start, "end": end, "note": note,
+                                   "updated_at": timestamp})
+        except KeyError:
+            return self.send_error_json(HTTPStatus.NOT_FOUND, "Aufnahme nicht gefunden")
+        except ValueError as exc:
+            return self.send_error_json(HTTPStatus.BAD_REQUEST, str(exc))
+
+    def do_DELETE(self) -> None:
+        path = unquote(urlparse(self.path).path)
+        match = re.fullmatch(r"/api/recordings/([a-f0-9]+)/bookmarks/([a-f0-9]{32})", path)
+        if not match:
+            return self.send_error_json(HTTPStatus.NOT_FOUND, "Nicht gefunden")
+        recording_id, bookmark_id = match.groups()
+        with DB_LOCK, connect_db() as conn:
+            cursor = conn.execute("DELETE FROM bookmarks WHERE id=? AND recording_id=?", (bookmark_id, recording_id))
+        if not cursor.rowcount:
+            return self.send_error_json(HTTPStatus.NOT_FOUND, "Merkliste-Eintrag nicht gefunden")
+        return self.send_json({"deleted": bookmark_id})
+
 
 def resume_pending_jobs() -> None:
     """Resume recordings that were interrupted during processing."""
@@ -800,7 +1043,7 @@ def worker_loop() -> None:
 
 def main() -> None:
     global DATA_DIR, DB_PATH
-    parser = argparse.ArgumentParser(description="Lokale Audio Workbench v0.2")
+    parser = argparse.ArgumentParser(description="Lokale Audio Workbench v0.3")
     parser.add_argument("--host", default="127.0.0.1", help="127.0.0.1 für nur diesen Rechner, 0.0.0.0 für das LAN")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)

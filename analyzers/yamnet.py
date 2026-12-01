@@ -148,9 +148,76 @@ def _merge_events(events: list[dict[str, Any]], gap: float = 0.5) -> list[dict[s
         if merged and merged[-1]["label"] == event["label"] and event["start"] <= merged[-1]["end"] + gap:
             merged[-1]["end"] = max(merged[-1]["end"], event["end"])
             merged[-1]["confidence"] = max(merged[-1]["confidence"], event["confidence"])
+            merged[-1]["hit_count"] += event["hit_count"]
+            merged[-1]["active_seconds"] = round(merged[-1]["active_seconds"] + event["active_seconds"], 3)
         else:
             merged.append(event)
     return merged
+
+
+def summarize_frame_hits(
+    frame_hits: list[list[Any]],
+    class_names: list[str],
+    frame_duration: float,
+    frame_hop: float,
+    duration: float,
+    threshold: float = 0.2,
+) -> dict[str, Any]:
+    """Build searchable events and per-class totals from sparse top-k frame scores.
+
+    Each frame row is ``[window_start, [[class_index, score], ...]]``. A hit
+    contributes one hop of active time, so overlapping windows are not counted
+    twice when estimating how long a sound was present.
+    """
+    raw_events: list[dict[str, Any]] = []
+    totals: dict[int, dict[str, Any]] = {}
+    for row in frame_hits:
+        start = float(row[0])
+        if start >= duration:
+            continue
+        contribution = min(frame_hop, max(0.0, duration - start))
+        end = min(duration, start + frame_duration)
+        for class_index, raw_score in row[1]:
+            class_index = int(class_index)
+            score = float(raw_score)
+            if score < threshold or class_index < 0 or class_index >= len(class_names):
+                continue
+            label = class_names[class_index]
+            item = totals.setdefault(class_index, {
+                "class_index": class_index,
+                "label": label,
+                "confidence": 0.0,
+                "hit_count": 0,
+                "active_seconds": 0.0,
+                "event_count": 0,
+            })
+            item["confidence"] = max(item["confidence"], score)
+            item["hit_count"] += 1
+            item["active_seconds"] += contribution
+            raw_events.append({
+                "start": round(start, 3),
+                "end": round(end, 3),
+                "label": label,
+                "confidence": round(score, 4),
+                "hit_count": 1,
+                "active_seconds": round(contribution, 3),
+            })
+
+    events = _merge_events(sorted(raw_events, key=lambda item: (item["label"], item["start"])), gap=0.5)
+    events.sort(key=lambda item: (item["start"], item["label"]))
+    event_counts: dict[str, int] = {}
+    for event in events:
+        event_counts[event["label"]] = event_counts.get(event["label"], 0) + 1
+    for item in totals.values():
+        item["active_seconds"] = round(item["active_seconds"], 3)
+        item["event_count"] = event_counts.get(item["label"], 0)
+        item["confidence"] = round(item["confidence"], 4)
+
+    top_labels = sorted(
+        totals.values(),
+        key=lambda item: (-item["active_seconds"], -item["hit_count"], -item["confidence"], item["label"]),
+    )
+    return {"events": events, "top_labels": top_labels}
 
 
 class YAMNetAnalyzer:
@@ -162,7 +229,7 @@ class YAMNetAnalyzer:
         self,
         model_path: str | Path | None = None,
         class_map_path: str | Path | None = None,
-        threshold: float = 0.35,
+        threshold: float = 0.2,
         top_k: int = 5,
     ) -> None:
         raw_model_path = model_path or os.environ.get("AUDIO_WORKBENCH_YAMNET_MODEL")
@@ -216,32 +283,19 @@ class YAMNetAnalyzer:
             frame_hop = 0.48
             backend = "tensorflow-hub"
         names = self._class_names or []
-        raw_events: list[dict[str, Any]] = []
-        best_scores: dict[str, float] = {}
+        frame_hits: list[list[Any]] = []
         for frame_index, frame in enumerate(scores):
             top_indices = np.argsort(frame)[-self.top_k :][::-1]
+            predictions: list[list[Any]] = []
             for class_index in top_indices:
                 score = float(frame[class_index])
                 if score < self.threshold or int(class_index) >= len(names):
                     continue
-                label = names[int(class_index)]
-                best_scores[label] = max(best_scores.get(label, 0.0), score)
-                raw_events.append(
-                    {
-                        "start": round(frame_index * frame_hop, 3),
-                        "end": round(frame_index * frame_hop + frame_duration, 3),
-                        "label": label,
-                        "confidence": round(score, 3),
-                    }
-                )
-        events = _merge_events(sorted(raw_events, key=lambda item: (item["start"], item["label"])))
+                predictions.append([int(class_index), round(score, 4)])
+            if predictions:
+                frame_hits.append([round(frame_index * frame_hop, 3), predictions])
         duration = len(samples) / sample_rate if sample_rate else 0.0
-        for event in events:
-            event["end"] = round(min(event["end"], duration), 3)
-        top_labels = [
-            {"label": label, "confidence": round(score, 3)}
-            for label, score in sorted(best_scores.items(), key=lambda pair: pair[1], reverse=True)[:20]
-        ]
+        aggregates = summarize_frame_hits(frame_hits, names, frame_duration, frame_hop, duration, self.threshold)
         return {
             "type": "audio_events",
             "method": "yamnet",
@@ -250,9 +304,13 @@ class YAMNetAnalyzer:
             "sample_rate": sample_rate,
             "frame_duration_seconds": frame_duration,
             "frame_hop_seconds": frame_hop,
+            "frame_count": len(scores),
             "threshold": self.threshold,
-            "top_labels": top_labels,
-            "events": [event for event in events if event["end"] > event["start"]],
+            "top_k": self.top_k,
+            "class_names": names,
+            "top_labels": aggregates["top_labels"],
+            "events": aggregates["events"],
+            "frame_hits": frame_hits,
             "analysis_note": "YAMNet liefert AudioSet-Klassen; Ortsklassifikation ist ein eigener Analyzer.",
         }
 

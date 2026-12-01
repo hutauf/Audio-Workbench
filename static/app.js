@@ -1,6 +1,10 @@
 const state = { recordings: [], selectedId: null, detail: null, pollTimer: null, resizeObserver: null,
   offset: 0, total: 0, limit: 50, listRequest: 0, detailRequest: 0, visualRequest: 0,
-  viewStart: 0, viewSeconds: 30, visual: null, signature: null, pendingSeek: null };
+  viewStart: 0, viewSeconds: 30, visual: null, signature: null, pendingSeek: null,
+  rangeStart: null, rangeEnd: null, rangePlayback: false, loopSelection: false,
+  bookmarkEditingId: null, exportFormat: 'txt', transcriptEditingIndex: null,
+  transcriptDraft: '', speakerDrafts: {}, selectedSoundLabel: null, soundEventOffset: 0,
+  soundQuery: '', soundSortKey: 'active_seconds', soundSortDirection: 'desc' };
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -20,6 +24,45 @@ function formatDuration(seconds) {
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function formatMomentTime(seconds) {
+  if (seconds == null) return '';
+  const centiseconds = Math.round(seconds * 100);
+  const hours = Math.floor(centiseconds / 360000);
+  const minutes = Math.floor((centiseconds % 360000) / 6000);
+  const wholeSeconds = Math.floor((centiseconds % 6000) / 100);
+  const fraction = String(centiseconds % 100).padStart(2, '0');
+  return `${hours ? `${hours}:${String(minutes).padStart(2, '0')}` : minutes}:${String(wholeSeconds).padStart(2, '0')}.${fraction}`;
+}
+
+function parseMomentTime(value) {
+  const normalized = value.trim().replace(',', '.');
+  if (!/^\d+(?::[0-5]?\d){0,2}(?:\.\d{1,2})?$/.test(normalized)) return null;
+  const parts = normalized.split(':').map(Number);
+  if (parts.length > 1 && parts.at(-1) >= 60) return null;
+  return parts.reduce((seconds, part) => seconds * 60 + part, 0);
+}
+
+function hasMomentRange() {
+  return Number.isFinite(state.rangeStart) && Number.isFinite(state.rangeEnd) &&
+    state.rangeStart >= 0 && state.rangeEnd > state.rangeStart &&
+    state.rangeEnd <= Number(state.detail?.duration || 0) + 0.001;
+}
+
+function setMomentRange(start, end) {
+  const duration = Number(state.detail?.duration || 0);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || end > duration + 0.001) {
+    showToast('Bitte einen Bereich innerhalb der Aufnahme wählen.');
+    return false;
+  }
+  state.rangeStart = start;
+  state.rangeEnd = Math.min(end, duration);
+  if (state.rangePlayback) $('#audio-player')?.pause();
+  state.rangePlayback = false;
+  updateMomentControls();
+  drawVisuals();
+  return true;
 }
 
 function formatBytes(bytes) {
@@ -118,6 +161,15 @@ async function selectRecording(id, start = null) {
   clearTimeout(state.pollTimer);
   if (id !== state.selectedId) {
     state.detail = null;
+    state.rangeStart = null;
+    state.rangeEnd = null;
+    state.rangePlayback = false;
+    state.loopSelection = false;
+    state.bookmarkEditingId = null;
+    state.exportFormat = 'txt';
+    state.transcriptEditingIndex = null;
+    state.transcriptDraft = '';
+    state.speakerDrafts = {};
     $('#main-content').innerHTML = '<div class="content-width empty-state">Aufnahme wird geladen …</div>';
   }
   state.selectedId = id;
@@ -154,16 +206,23 @@ function getResult(id) {
   return state.detail?.results?.find((item) => item.analyzer_id === id)?.payload;
 }
 
+function getTranscript() {
+  return state.detail?.transcript_review?.payload || getResult('whisper_cpp') || {};
+}
+
 function renderDetail() {
   const item = state.detail;
   const previousPlayer = $('#audio-player');
   const keepPlayer = previousPlayer?.dataset.recordingId === item.id;
   const wasPlaying = keepPlayer && !previousPlayer.paused;
   const tagDraft = keepPlayer ? $('#recording-tags')?.value : null;
+  const momentDraft = keepPlayer ? $('#moment-note')?.value : null;
   const profile = getResult("audio_profile") || {};
   const vadId = getResult("vad_silero") ? "vad_silero" : "vad_energy";
   const vad = getResult(vadId) || {};
   const waveform = getResult("waveform") || {};
+  const transcript = getResult("whisper_cpp");
+  const missingUploadConfirmation = transcript?.method === "gemini_transcribe" && transcript.temporary_upload_deleted === false;
   const activeJobs = (item.jobs || []).filter((job) => job.status !== "done");
   const readyCount = (item.jobs || []).filter((job) => job.status === "done").length;
   const totalJobs = item.jobs?.length || 3;
@@ -198,8 +257,10 @@ function renderDetail() {
         <div class="timeline-toolbar"><span>Amplitude / Zeit</span><div class="timeline-legend"><span class="legend-item"><i class="legend-swatch speech"></i>Sprache</span><span class="legend-item"><i class="legend-swatch playhead"></i>Position</span></div></div>
         <div class="waveform-wrap"><canvas id="waveform-canvas"></canvas><div class="timeline-labels"><span id="view-label-start">0:00</span><span id="view-label-end">${formatDuration(item.duration)}</span></div></div>
         <div class="spectrogram-wrap"><canvas id="spectrogram-canvas"></canvas><span class="spectrogram-label">Frequenz / Spektrogramm</span></div>
-        <div class="timeline-help" id="view-help">Zeitfenster werden nachgeladen. Klicke auf Waveform oder Ereignis zum Springen.</div>
+        <div class="timeline-help" id="view-help">Zeitfenster werden nachgeladen. Ziehe auf der Waveform für eine Auswahl; ein Klick springt zur Position.</div>
       </section>
+
+      ${renderMomentsSection(item)}
 
       <div class="section-title"><h2>Analyse-Layer</h2><span>${readyCount} von ${totalJobs} aktiv</span></div>
       <section class="metrics-grid">
@@ -216,6 +277,7 @@ function renderDetail() {
       <div class="section-title"><h2>Sprachaktivität</h2><span>${escapeHtml(vadLabel)}</span></div>
       <section class="event-list">${renderEvents(vad.events || [], "Noch keine Sprachbereiche. Sobald der VAD-Job fertig ist, erscheinen sie hier.")}</section>
 
+      ${missingUploadConfirmation ? '<div class="review-notice" id="gemini-upload-notice" role="status">Bei mindestens einem Audioupload an Google fehlt die Löschbestätigung.</div>' : ''}
       ${renderTranscriptSection()}
       ${renderChatSection()}
       ${renderSpeakerSection()}
@@ -224,7 +286,9 @@ function renderDetail() {
   if (keepPlayer) $('#audio-player').replaceWith(previousPlayer);
   if (wasPlaying) previousPlayer.play().catch(() => {});
   if (tagDraft != null) $('#recording-tags').value = tagDraft;
+  if (momentDraft != null) $('#moment-note').value = momentDraft;
   $('#view-seconds').value = String(state.viewSeconds);
+  $('#transcript-format').value = state.exportFormat;
   if (state.pendingSeek != null) {
     const player = $('#audio-player');
     const seek = state.pendingSeek;
@@ -233,12 +297,72 @@ function renderDetail() {
     state.pendingSeek = null;
   }
   bindDetailEvents();
+  updateMomentControls();
   drawVisuals();
 }
 
+function renderMomentsSection(item) {
+  const bookmarks = item.bookmarks || [];
+  return `
+    <div class="section-title"><h2>Auswahl & Merkliste</h2><span>${bookmarks.length} ${bookmarks.length === 1 ? 'gespeicherter Bereich' : 'gespeicherte Bereiche'}</span></div>
+    <section class="moments-panel">
+      <p class="moments-help">Ziehe auf der Waveform oder setze Start und Ende an der Abspielposition. Zeiten: Min:Sek.Hundertstel.</p>
+      <div class="moments-controls">
+        <label>Start<input id="moment-start" type="text" inputmode="decimal" placeholder="0:00.00" aria-label="Auswahl Startzeit" /></label>
+        <button id="moment-set-start" class="small-button" type="button">Start = Position</button>
+        <label>Ende<input id="moment-end" type="text" inputmode="decimal" placeholder="0:00.00" aria-label="Auswahl Endzeit" /></label>
+        <button id="moment-set-end" class="small-button" type="button">Ende = Position</button>
+      </div>
+      <div class="moments-actions">
+        <button id="moment-play" class="small-button" type="button">Bereich abspielen</button>
+        <label class="loop-toggle"><input id="moment-loop" type="checkbox" /> Wiederholen</label>
+        <button id="moment-clip" class="small-button" type="button">Audio-Auswahl herunterladen (WAV)</button>
+        <span id="moment-range-label" aria-live="polite">Kein Bereich ausgewählt</span>
+      </div>
+      <form id="moment-form" class="moment-form">
+        <label>Notiz zum Bereich<textarea id="moment-note" maxlength="2000" rows="2" placeholder="Was ist hier zu hören?"></textarea></label>
+        <div class="moment-form-actions"><button id="moment-save" class="small-button" type="submit">Bereich merken</button><button id="moment-cancel-edit" class="small-button" type="button" hidden>Bearbeitung abbrechen</button></div>
+      </form>
+      <div class="moment-export">
+        <label>Transkriptformat <select id="transcript-format"><option value="txt">TXT</option><option value="srt">SRT</option><option value="vtt">VTT</option></select></label>
+        <button id="transcript-full-download" class="small-button" type="button">Gesamtes Transkript</button>
+        <button id="transcript-selection-download" class="small-button" type="button">Transkript der Auswahl</button>
+        <span>${getResult('whisper_cpp') ? 'Auswahl-Zeitstempel beginnen bei 0:00.' : 'Für diese Aufnahme liegt noch kein Transkript vor.'}</span>
+      </div>
+      <div class="bookmarks-list" id="bookmarks-list">
+        ${bookmarks.length ? bookmarks.map(bookmark => `
+          <div class="bookmark-row">
+            <div class="bookmark-copy"><strong>${formatMomentTime(bookmark.start)} – ${formatMomentTime(bookmark.end)}</strong><span>${bookmark.note ? escapeHtml(bookmark.note) : 'Ohne Notiz'}</span></div>
+            <div class="bookmark-actions"><button class="small-button" type="button" data-bookmark-play="${bookmark.id}">Abspielen</button><button class="small-button" type="button" data-bookmark-edit="${bookmark.id}">Bearbeiten</button><button class="small-button" type="button" data-bookmark-delete="${bookmark.id}">Löschen</button></div>
+          </div>`).join('') : '<p class="bookmarks-empty">Noch keine Bereiche gespeichert.</p>'}
+      </div>
+    </section>`;
+}
+
+function updateMomentControls() {
+  const start = $('#moment-start'), end = $('#moment-end');
+  if (!start || !end) return;
+  if (document.activeElement !== start) start.value = formatMomentTime(state.rangeStart);
+  if (document.activeElement !== end) end.value = formatMomentTime(state.rangeEnd);
+  const selected = hasMomentRange();
+  for (const id of ['moment-play', 'moment-clip', 'moment-save']) $(`#${id}`).disabled = !selected;
+  $('#moment-loop').checked = state.loopSelection;
+  $('#moment-range-label').textContent = selected ? `${formatMomentTime(state.rangeStart)} – ${formatMomentTime(state.rangeEnd)}` : 'Kein Bereich ausgewählt';
+  const transcript = getResult('whisper_cpp');
+  const timed = Boolean(transcript?.segments?.length);
+  const selectionHasTranscript = selected && timed && transcript.segments.some(segment =>
+    segment && Number(segment.end) > state.rangeStart && Number(segment.start) < state.rangeEnd);
+  const format = $('#transcript-format').value;
+  $('#transcript-full-download').disabled = !transcript || (format !== 'txt' && !timed);
+  $('#transcript-selection-download').disabled = !selectionHasTranscript;
+  $('#moment-save').textContent = state.bookmarkEditingId ? 'Änderung speichern' : 'Bereich merken';
+  $('#moment-cancel-edit').hidden = !state.bookmarkEditingId;
+}
+
 function mergeChatTranscript() {
-  const transcript = getResult("whisper_cpp") || {};
+  const transcript = getTranscript();
   const diarization = getResult("diarization") || {};
+  const names = state.detail?.speaker_names || {};
 
   if (!transcript.segments || transcript.segments.length === 0) return null;
 
@@ -246,12 +370,13 @@ function mergeChatTranscript() {
   const speakers = diarization.events || [];
 
   // Match each transcript segment with speaker based on MAXIMUM OVERLAP
-  const chatMessages = segments.map(seg => {
-    let bestSpeaker = null;
+  const chatMessages = segments.map((seg, segmentIndex) => {
+    const nativeSpeaker = speakers.find(sp => sp.source_segment_index === segmentIndex);
+    let bestSpeaker = nativeSpeaker || null;
     let maxOverlap = 0;
 
     // Calculate overlap with each speaker event
-    speakers.forEach(sp => {
+    (nativeSpeaker || diarization.derived_from ? [] : speakers).forEach(sp => {
       const overlapStart = Math.max(seg.start, sp.start);
       const overlapEnd = Math.min(seg.end, sp.end);
       const overlap = Math.max(0, overlapEnd - overlapStart);
@@ -266,14 +391,14 @@ function mergeChatTranscript() {
       start: seg.start,
       end: seg.end,
       text: seg.text,
-      speaker: bestSpeaker ? bestSpeaker.label : "UNKNOWN",
+      speaker: bestSpeaker ? (names[bestSpeaker.label] || bestSpeaker.display_label || bestSpeaker.label) : "Nicht zugeordnet",
       speakerIndex: bestSpeaker ? bestSpeaker.speaker_index : -1,
       overlap: maxOverlap
     };
   });
 
   // Keep individual segments (no grouping) for transparency
-  return chatMessages.map(msg => ({
+  return chatMessages.filter(msg => String(msg.text || '').trim()).map(msg => ({
     speaker: msg.speaker,
     speakerIndex: msg.speakerIndex,
     start: msg.start,
@@ -284,26 +409,37 @@ function mergeChatTranscript() {
 }
 
 function renderTranscriptSection() {
-  const transcript = getResult("whisper_cpp") || {};
+  const transcript = getTranscript();
   if (!transcript.segments || transcript.segments.length === 0) return "";
-
-  const fullText = transcript.text || transcript.segments.map(s => s.text).join(" ");
+  const review = state.detail?.transcript_review;
+  const fullText = transcript.segments.map(s => s.text || '').filter(Boolean).join(' ');
 
   return `
-    <div class="section-title"><h2>Transkript</h2><span>${transcript.segments.length} Segmente · ${transcript.language || "de"}</span></div>
+    <div class="section-title"><h2>Transkript</h2><span>${transcript.segments.length} Segmente · ${escapeHtml(transcript.language || "de")}${review ? ' · Korrigierte Fassung' : ''}</span></div>
     <section class="transcript-panel">
+      ${review?.newer_generated_result ? `<div class="review-notice">Eine neue Analyse liegt vor. Deine korrigierte Fassung bleibt aktiv.
+        <details class="generated-comparison"><summary>Neue Analyse vergleichen</summary>
+          ${(getResult('whisper_cpp')?.segments || []).map(seg => `<div><span>${formatDuration(seg.start)} – ${formatDuration(seg.end)}</span>${escapeHtml(seg.text || '—')}</div>`).join('') || '<div>Keine neuen Segmente.</div>'}
+        </details>
+      </div>` : ''}
       <div class="transcript-full">${escapeHtml(fullText)}</div>
-      <div class="transcript-segments">${transcript.segments.map(seg => `
+      <div class="transcript-segments">${transcript.segments.map((seg, index) => `
         <div class="transcript-segment" data-start="${seg.start}">
           <span class="transcript-time">${formatDuration(seg.start)} – ${formatDuration(seg.end)}</span>
-          <span class="transcript-text">${escapeHtml(seg.text)}</span>
+          <span class="transcript-text">${escapeHtml(seg.text || '—')}</span>
+          <button type="button" class="small-button transcript-edit-button" data-transcript-edit="${index}" aria-label="Segment ${index + 1} korrigieren">Korrigieren</button>
         </div>
+        ${state.transcriptEditingIndex === index ? `<form class="transcript-edit-form" id="transcript-edit-form">
+          <label for="transcript-edit-text">Text für Segment ${index + 1}</label>
+          <textarea id="transcript-edit-text" maxlength="4000" rows="3">${escapeHtml(state.transcriptDraft)}</textarea>
+          <div class="transcript-edit-actions"><button class="small-button" type="submit">Korrektur speichern</button><button class="small-button" type="button" id="transcript-edit-cancel">Abbrechen</button></div>
+        </form>` : ''}
       `).join("")}</div>
     </section>`;
 }
 
 function renderChatSection() {
-  const transcript = getResult("whisper_cpp") || {};
+  const transcript = getTranscript();
   const diarization = getResult("diarization") || {};
 
   // Only show chat if we have both transcript and diarization
@@ -316,7 +452,7 @@ function renderChatSection() {
   const speakers = [...new Set(diarization.events.map(e => e.label))];
 
   return `
-    <div class="section-title"><h2>Konversation</h2><span>${speakers.length} Sprecher · ${chatMessages.length} Nachrichten</span></div>
+    <div class="section-title"><h2>Konversation</h2><span>${speakers.length} ${diarization.speaker_scope === 'chunk' ? 'Sprecherlabels' : 'Sprecher'} · ${chatMessages.length} Nachrichten</span></div>
     <section class="chat-panel">
       ${chatMessages.map(msg => {
         const speakerColor = ["blue", "green", "amber", "purple", "pink"][msg.speakerIndex % 5] || "blue";
@@ -336,45 +472,143 @@ function renderChatSection() {
 
 function renderSpeakerSection() {
   const diarization = getResult("diarization") || {};
-
-  if (!diarization.events || diarization.events.length === 0) return "";
-  const speakers = [...new Set(diarization.events.map(e => e.label))];
+  const names = state.detail?.speaker_names || {};
+  const events = diarization.events || [];
+  if (!events.length && !Object.keys(names).length) return "";
+  const speakers = [...new Set(events.map(e => e.label))];
+  const olderNames = Object.entries(names).filter(([label]) => !speakers.includes(label));
+  const displayLabel = label => events.find(event => event.label === label)?.display_label || label;
+  const speakerForm = (label, older = false) => `<form class="speaker-name-form" data-speaker-label="${escapeHtml(label)}">
+    <label><span>${escapeHtml(displayLabel(label))}</span><input type="text" maxlength="80" placeholder="Name eingeben" value="${escapeHtml(state.speakerDrafts[label] ?? names[label] ?? '')}" /></label>
+    <button class="small-button" type="submit">${older ? 'Aktualisieren' : 'Speichern'}</button>
+  </form>`;
   return `
-    <div class="section-title"><h2>Sprecher (Raw)</h2><span>${speakers.length} erkannte Sprecher · ${diarization.events.length} Segmente</span></div>
-    <section class="event-list">${renderEvents(diarization.events, "Keine Sprecher erkannt.")}</section>`;
+    <div class="section-title"><h2>Sprecher benennen</h2><span>${speakers.length} Sprecherlabels · ${events.length} Segmente</span></div>
+    <section class="speaker-name-panel">
+      <p>Gib den erkannten Labels Namen für diese Aufnahme. Nach einer neuen Sprecheranalyse solltest du die Zuordnung prüfen.</p>
+      ${diarization.derived_from ? `<p>${escapeHtml(diarization.analysis_note || '')}</p>` : ''}
+      ${speakers.map(label => speakerForm(label)).join('')}
+      ${olderNames.length ? `<p class="older-speaker-names">Frühere Zuordnungen ohne aktuelles Label. Du kannst sie hier ändern oder mit leerem Namen entfernen.</p>${olderNames.map(([label]) => speakerForm(label, true)).join('')}` : ''}
+    </section>
+    <section class="event-list">${renderEvents(events.map(event => ({...event, label: names[event.label] ? `${names[event.label]} (${displayLabel(event.label)})` : displayLabel(event.label)})), "Keine Sprecher erkannt.")}</section>`;
 }
 
 function renderSoundEventsSection() {
   const yamnet = getResult("yamnet") || {};
   const birdnet = getResult("birdnet") || {};
-  const hasYamnet = yamnet.events && yamnet.events.length > 0;
+  const hasYamnet = Boolean(getResult('yamnet'));
   const hasBirdnet = birdnet.events && birdnet.events.length > 0;
   if (!hasYamnet && !hasBirdnet) return "";
-
-  let html = `<div class="section-title"><h2>Sound Events</h2><span>`;
-  if (hasYamnet) html += `YAMNet: ${yamnet.events.length} · `;
-  if (hasBirdnet) html += `BirdNET: ${birdnet.events.length}`;
-  html += `</span></div>`;
+  let html = '<div class="section-title"><h2>Sound Events</h2><span>';
+  if (hasYamnet) html += 'YAMNet: ' + (yamnet.events || []).length + ' Ereignisse · ';
+  if (hasBirdnet) html += 'BirdNET: ' + birdnet.events.length;
+  html += '</span></div>';
 
   if (hasYamnet) {
-    const topLabels = yamnet.top_labels?.slice(0, 10) || [];
-    html += `<section class="sound-events-panel">
-      <h3>YAMNet / AudioSet</h3>
-      ${topLabels.length ? `<div class="top-labels">${topLabels.map(l => `<span class="label-tag">${escapeHtml(l.label)} <em>${Math.round(l.confidence * 100)}%</em></span>`).join("")}</div>` : ""}
-      <div class="event-list compact">${renderEvents(yamnet.events, "Keine Events.")}</div>
-    </section>`;
+    const summary = getYamnetSummary(yamnet);
+    const classCount = yamnet.class_names?.length || 521;
+    const topLabels = [...summary].sort((a, b) => b.active_seconds - a.active_seconds || b.hit_count - a.hit_count).slice(0, 6);
+    if (!summary.some(row => row.label === state.selectedSoundLabel)) state.selectedSoundLabel = topLabels[0] ? topLabels[0].label : null;
+    const selected = state.selectedSoundLabel;
+    const selectedSummary = summary.find(row => row.label === selected);
+    const selectedEvents = (yamnet.events || []).filter(event => event.label === selected).sort((a, b) => a.start - b.start);
+    const pageSize = 20;
+    const pageCount = Math.max(1, Math.ceil(selectedEvents.length / pageSize));
+    state.soundEventOffset = Math.min(state.soundEventOffset, (pageCount - 1) * pageSize);
+    const shownEvents = selectedEvents.slice(state.soundEventOffset, state.soundEventOffset + pageSize);
+    const cards = topLabels.map(row =>
+      '<button type="button" class="sound-summary-card ' + (row.label === selected ? 'is-selected' : '') +
+      '" data-sound-select="' + escapeHtml(row.label) + '"><span>' + escapeHtml(row.label) +
+      '</span><strong>' + formatSoundSeconds(row.active_seconds) + '</strong><small>' + row.hit_count +
+      ' Treffer · ' + row.event_count + ' Abschnitte</small></button>'
+    ).join('');
+    const detailCaption = selectedSummary
+      ? formatSoundSeconds(selectedSummary.active_seconds) + ' geschätzte Aktivzeit · ' + selectedSummary.hit_count +
+        ' Treffer · maximale Fenstersicherheit ' + Math.round(selectedSummary.confidence * 100) + ' %'
+      : '';
+    const shownRange = selectedEvents.length
+      ? (state.soundEventOffset + 1) + '–' + Math.min(state.soundEventOffset + pageSize, selectedEvents.length) + ' / ' + selectedEvents.length
+      : '0 Ereignisse';
+
+    html += '<section class="sound-events-panel"><div class="sound-panel-heading"><div><h3>YAMNet / AudioSet</h3><p>' + classCount + ' AudioSet-Klassen · Top 5 je Fenster ab ' +
+      Math.round((yamnet.threshold == null ? 0.2 : yamnet.threshold) * 100) + ' %</p></div></div>' +
+      (cards ? '<div class="sound-summary-cards">' + cards + '</div>' : '<div class="no-events">Keine Treffer über der Schwelle erkannt.</div>') +
+      '<div class="sound-chart-heading"><h4>Zeitlicher Verlauf</h4><span>Farbton = Klasse · Deckkraft = Konfidenz · Klick springt zur Audiozeit</span></div>' +
+      (yamnet.frame_count != null
+        ? '<div class="sound-chart-wrap"><canvas id="sound-heatmap" tabindex="0" role="img" aria-label="Zeitverlauf der YAMNet-Klassen. Das Zeitfenster oben steuert Zoom und Ausschnitt. Klick springt zur Audioposition."></canvas><div class="sound-chart-tooltip" id="sound-chart-tooltip" hidden></div></div>'
+        : '<p class="sound-chart-note">Für ältere YAMNet-Ergebnisse ist noch keine Zeitmatrix gespeichert. Starte YAMNet über „Analyzer“ erneut, um den Verlauf zu erzeugen.</p>') +
+      '<div class="sound-table-heading"><h4>Klassenübersicht</h4><label>Suchen<input id="sound-label-search" type="search" value="' +
+      escapeHtml(state.soundQuery) + '" placeholder="Klassenname …"></label></div><div id="sound-label-table">' +
+      renderYamnetTable(summary) + '</div><div class="sound-selected-heading"><div><h4>' +
+      escapeHtml(selected || 'Keine Klasse ausgewählt') + '</h4><span>' + detailCaption +
+      '</span></div><div class="sound-event-pages"><button type="button" class="small-button" data-sound-page="prev" ' +
+      (state.soundEventOffset <= 0 ? 'disabled' : '') + '>Zurück</button><span>' + shownRange +
+      '</span><button type="button" class="small-button" data-sound-page="next" ' +
+      (state.soundEventOffset + pageSize >= selectedEvents.length ? 'disabled' : '') + '>Weiter</button></div></div>' +
+      '<div class="event-list compact">' + renderEvents(shownEvents, selected ? 'Für diese Klasse sind keine Ereignisse gespeichert.' : 'Keine Klasse ausgewählt.') + '</div>' +
+      '<p class="sound-chart-note">Aktivzeit zählt Treffer × Fensterschrittweite, damit die 50-%-Überlappung nicht doppelt zählt. Werte sind Modellkonfidenzen und nicht kalibriert.</p></section>';
   }
 
   if (hasBirdnet) {
     const topLabels = birdnet.top_labels?.slice(0, 10) || [];
-    html += `<section class="sound-events-panel">
-      <h3>BirdNET / Vogelstimmen</h3>
-      ${topLabels.length ? `<div class="top-labels">${topLabels.map(l => `<span class="label-tag bird">${escapeHtml(l.label)} <em>${Math.round(l.confidence * 100)}%</em></span>`).join("")}</div>` : ""}
-      <div class="event-list compact">${renderEvents(birdnet.events, "Keine Vögel erkannt.")}</div>
-    </section>`;
+    html += '<section class="sound-events-panel"><h3>BirdNET / Vogelstimmen</h3>' +
+      (topLabels.length ? '<div class="top-labels">' + topLabels.map(l => '<span class="label-tag bird">' +
+        escapeHtml(l.label) + ' <em>' + Math.round(l.confidence * 100) + '%</em></span>').join('') + '</div>' : '') +
+      '<div class="event-list compact">' + renderEvents(birdnet.events, 'Keine Vögel erkannt.') + '</div></section>';
   }
-
   return html;
+}
+
+function getYamnetSummary(yamnet) {
+  const labels = yamnet.top_labels || [];
+  if (labels.some(row => row.hit_count != null && row.active_seconds != null)) return labels;
+  const frameDuration = Number(yamnet.frame_duration_seconds || 0.96);
+  const hop = Number(yamnet.frame_hop_seconds || 0.48);
+  const summary = new Map(labels.map(row => [row.label, {
+    label: row.label, confidence: Number(row.confidence || 0), hit_count: 0, active_seconds: 0, event_count: 0,
+  }]));
+  for (const event of yamnet.events || []) {
+    const row = summary.get(event.label) || {
+      label: event.label, confidence: 0, hit_count: 0, active_seconds: 0, event_count: 0,
+    };
+    const hits = Number(event.hit_count || Math.max(1,
+      Math.round((Number(event.end) - Number(event.start) - frameDuration) / hop) + 1));
+    row.hit_count += hits;
+    row.active_seconds += Number(event.active_seconds ?? hits * hop);
+    row.event_count += 1;
+    row.confidence = Math.max(row.confidence, Number(event.confidence || 0));
+    summary.set(event.label, row);
+  }
+  return [...summary.values()].sort((a, b) => b.active_seconds - a.active_seconds || b.hit_count - a.hit_count);
+}
+
+function formatSoundSeconds(value) {
+  const seconds = Number(value || 0);
+  return seconds.toFixed(seconds < 10 ? 1 : 0) + ' s';
+}
+
+function renderYamnetTable(summary) {
+  const query = state.soundQuery.trim().toLocaleLowerCase();
+  const rows = summary.filter(row => !query || row.label.toLocaleLowerCase().includes(query));
+  rows.sort((a, b) => {
+    const direction = state.soundSortDirection === 'asc' ? 1 : -1;
+    const first = a[state.soundSortKey], second = b[state.soundSortKey];
+    return (typeof first === 'string' ? first.localeCompare(second) :
+      Number(first || 0) - Number(second || 0)) * direction;
+  });
+  const shown = rows.slice(0, 100);
+  if (!shown.length) return '<p class="sound-chart-note">Keine Klasse passt zur Suche.</p>';
+  return '<div class="sound-table-scroll"><table class="sound-label-table"><thead><tr>' +
+    '<th><button type="button" data-sound-sort="label">Klasse</button></th>' +
+    '<th><button type="button" data-sound-sort="active_seconds">Aktivzeit</button></th>' +
+    '<th><button type="button" data-sound-sort="hit_count">Treffer</button></th>' +
+    '<th><button type="button" data-sound-sort="confidence">Max. Konfidenz</button></th></tr></thead><tbody>' +
+    shown.map(row => '<tr class="' + (row.label === state.selectedSoundLabel ? 'is-selected' : '') +
+      '"><td><button type="button" class="sound-table-label" data-sound-select="' + escapeHtml(row.label) +
+      '">' + escapeHtml(row.label) + '</button></td><td>' + formatSoundSeconds(row.active_seconds) +
+      '</td><td>' + row.hit_count + '</td><td>' + Math.round(row.confidence * 100) + ' %</td></tr>').join('') +
+    '</tbody></table></div>' + (rows.length > shown.length
+      ? '<p class="sound-chart-note">' + rows.length + ' Trefferklassen; zur Übersicht werden die ersten 100 gezeigt.</p>' : '');
 }
 
 function renderEvents(events, emptyMessage = "Noch keine Ereignisse.") {
@@ -410,7 +644,7 @@ function renderAnalysisCards(item, profile, vad, waveform, vadId = "vad_energy")
         <div class="analysis-top">
           <div class="analysis-icon">${icon}</div>
           <div class="analysis-actions">
-            <button class="rerun-button" data-analyzer-id="${id}" title="Neu ausführen">↻</button>
+            ${job(id).derived_from ? '<span class="analysis-badge" title="Wird mit dem Transkript aktualisiert">Aus Transkript</span>' : `<button class="rerun-button" data-analyzer-id="${id}" title="Neu ausführen">↻</button>`}
             ${statusIcon(id)}
           </div>
         </div>
@@ -429,8 +663,8 @@ function renderAnalysisCards(item, profile, vad, waveform, vadId = "vad_energy")
     readyCard("∿", "Audio-Profil", "Pegel, Kanalzahl und Arbeitskopie", "audio_profile"),
     readyCard("⌁", "Waveform & Spektrum", "Downsampled für schnelle Navigation", "waveform"),
     readyCard("◌", vadId === "vad_silero" ? "Sprachaktivität / Silero" : "Sprachaktivität", vadId === "vad_silero" ? "ML-Segmente über sherpa-onnx" : "Zeitbereiche über Energie-Schwelle", vadId),
-    configuredOrPlanned("whisper_cpp", "Aa", "Transkript / whisper.cpp", "Lokale Speech-to-Text-Ausgabe", "Transkript", "Speech-to-Text nur auf erkannte Sprachbereiche", "sherpa-onnx / Whisper"),
-    configuredOrPlanned("diarization", "••", "Sprecher / Diarisierung", "Lokale Sprechersegmente", "Sprecher", "Diarisierung und Identität über mehrere Aufnahmen", "Embeddings"),
+    configuredOrPlanned("whisper_cpp", "Aa", job("whisper_cpp").name || "Transkript", job("whisper_cpp").description || "Speech-to-Text-Ausgabe", "Transkript", "Speech-to-Text nur auf erkannte Sprachbereiche", "sherpa-onnx / Whisper"),
+    configuredOrPlanned("diarization", "••", job("diarization").name || "Sprecher / Diarisierung", job("diarization").description || "Sprechersegmente", "Sprecher", "Sprecher innerhalb einer Aufnahme trennen und benennen", "Diarisierung"),
     configuredOrPlanned("yamnet", "✣", "Sound Events / YAMNet", "AudioSet-Klassen auf Zeitfenstern", "Sound Events", "Geräusche, Musik, Tiere und Umgebung", "YAMNet / PANNs"),
     configuredOrPlanned("birdnet", "♧", "Vogelstimmen / BirdNET", "BirdNET v2.4 Artenerkennung", "Vogelstimmen", "Arten und Zeitbereiche im Audio", "BirdNET lokal"),
     planned("⌂", "Ort / Szene", "Akustische Umgebung wie Wald oder U-Bahn", "DCASE ASC"),
@@ -511,7 +745,7 @@ function renderModalContent(analyzerId, result) {
       <div class="modal-event-list">${result.events.map(e => `
         <div class="modal-event-row">
           <span class="modal-event-time">${formatDuration(e.start)} – ${formatDuration(e.end)}</span>
-          <span class="modal-event-label">${escapeHtml(e.label)}</span>
+          <span class="modal-event-label">${escapeHtml(analyzerId === 'diarization' ? (state.detail?.speaker_names?.[e.label] || e.display_label || e.label) : e.label)}</span>
           <span class="modal-event-conf">${e.confidence != null ? Math.round(e.confidence * 100) + "%" : "—"}</span>
         </div>
       `).join("")}</div>
@@ -520,7 +754,120 @@ function renderModalContent(analyzerId, result) {
   return `<pre class="modal-json">${escapeHtml(JSON.stringify(result, null, 2))}</pre>`;
 }
 
+function playMoment() {
+  if (!hasMomentRange()) return;
+  const player = $('#audio-player');
+  if (!player) return;
+  state.rangePlayback = true;
+  player.currentTime = state.rangeStart;
+  player.play().catch(error => { state.rangePlayback = false; showToast(error.message); });
+}
+
+function downloadMoment(url) {
+  const link = document.createElement('a');
+  link.href = url;
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+function selectionParams() {
+  return new URLSearchParams({start: String(state.rangeStart), end: String(state.rangeEnd)});
+}
+
+function selectSoundLabel(label) {
+  state.selectedSoundLabel = label;
+  state.soundEventOffset = 0;
+  renderDetail();
+}
+
+function bindSoundLabelButtons() {
+  document.querySelectorAll('[data-sound-select]').forEach(button => {
+    button.onclick = () => selectSoundLabel(button.dataset.soundSelect);
+  });
+}
+
+function refreshSoundTable() {
+  const container = $('#sound-label-table');
+  if (!container) return;
+  container.innerHTML = renderYamnetTable(getYamnetSummary(getResult('yamnet') || {}));
+  bindSoundLabelButtons();
+  bindSoundSortButtons(container);
+}
+
+function bindSoundSortButtons(container) {
+  if (!container) return;
+  container.querySelectorAll('[data-sound-sort]').forEach(button => {
+    button.onclick = () => {
+      const key = button.dataset.soundSort;
+      state.soundSortDirection = state.soundSortKey === key && state.soundSortDirection === 'desc' ? 'asc' : 'desc';
+      state.soundSortKey = key;
+      refreshSoundTable();
+    };
+  });
+}
+
+function seekToSoundTime(time) {
+  const player = $('#audio-player');
+  if (!player) return;
+  state.rangePlayback = false;
+  const duration = Number(state.detail?.duration || 0);
+  const seek = Math.max(0, Math.min(duration, time));
+  if (player.readyState) player.currentTime = seek;
+  else state.pendingSeek = seek;
+  if (state.viewSeconds) {
+    state.viewStart = Math.max(0, Math.min(seek - state.viewSeconds / 2, Math.max(0, duration - state.viewSeconds)));
+    loadVisual();
+  }
+  player.play().catch(() => {});
+}
+
+function bindSoundHeatmap() {
+  const canvas = $('#sound-heatmap');
+  if (!canvas) return;
+  const tooltip = $('#sound-chart-tooltip');
+  canvas.onpointermove = event => {
+    const point = soundHeatmapPoint(canvas, event);
+    if (!point || !tooltip) { if (tooltip) tooltip.hidden = true; return; }
+    const yamnet = getResult('yamnet') || {};
+    const hit = nearestSoundFrame(yamnet, point.time, point.row.class_index);
+    const confidence = hit ? Math.round(Number(hit[1]) * 100) + ' %' : 'unter Schwelle';
+    tooltip.textContent = point.row.label + ' · ' + formatDuration(point.time) + ' · ' + confidence;
+    tooltip.hidden = false;
+    const bounds = canvas.getBoundingClientRect();
+    tooltip.style.left = Math.min(bounds.width - 190, Math.max(8, event.clientX - bounds.left + 12)) + 'px';
+    tooltip.style.top = Math.max(6, event.clientY - bounds.top + 12) + 'px';
+  };
+  canvas.onpointerleave = () => { if (tooltip) tooltip.hidden = true; };
+  canvas.onclick = event => {
+    const point = soundHeatmapPoint(canvas, event);
+    if (!point) return;
+    state.selectedSoundLabel = point.row.label;
+    state.soundEventOffset = 0;
+    renderDetail();
+    seekToSoundTime(point.time);
+  };
+}
+
+function bindSoundControls() {
+  bindSoundLabelButtons();
+  const search = $('#sound-label-search');
+  if (search) search.oninput = () => {
+    state.soundQuery = search.value;
+    refreshSoundTable();
+  };
+  bindSoundSortButtons($('#sound-label-table'));
+  document.querySelectorAll('[data-sound-page]').forEach(button => {
+    button.onclick = () => {
+      state.soundEventOffset = Math.max(0, state.soundEventOffset + (button.dataset.soundPage === 'next' ? 20 : -20));
+      renderDetail();
+    };
+  });
+  bindSoundHeatmap();
+}
+
 function bindDetailEvents() {
+  bindSoundControls();
   $('#tag-editor').addEventListener('submit', async event => {
     event.preventDefault();
     const id = state.detail.id;
@@ -548,17 +895,220 @@ function bindDetailEvents() {
   $("#copy-id")?.addEventListener("click", async () => {
     try { await navigator.clipboard.writeText(state.detail.id); showToast("Aufnahme-ID kopiert"); } catch { showToast(state.detail.id); }
   });
-  if ($('#audio-player')) $('#audio-player').ontimeupdate = drawVisuals;
-  $("#waveform-canvas")?.addEventListener("click", (event) => {
-    const canvas = event.currentTarget;
-    const bounds = canvas.getBoundingClientRect();
-    const duration = Number(state.visual?.end_seconds ?? state.detail.duration ?? 0) - Number(state.visual?.start_seconds ?? 0);
-    const player = $("#audio-player");
-    if (player && duration) player.currentTime = Number(state.visual?.start_seconds || 0) + Math.max(0, Math.min(duration, ((event.clientX - bounds.left) / bounds.width) * duration));
+  const player = $('#audio-player');
+  player.ontimeupdate = () => {
+    if (state.rangePlayback && hasMomentRange() && player.currentTime >= state.rangeEnd - 0.02) {
+      if (state.loopSelection) {
+        player.currentTime = state.rangeStart;
+        if (player.paused) player.play().catch(() => {});
+      } else {
+        state.rangePlayback = false;
+        player.pause();
+        player.currentTime = state.rangeEnd;
+      }
+    }
+    drawVisuals();
+  };
+  player.onended = () => {
+    if (state.rangePlayback && state.loopSelection && hasMomentRange()) {
+      player.currentTime = state.rangeStart;
+      player.play().catch(() => {});
+    } else state.rangePlayback = false;
+  };
+  const waveformCanvas = $('#waveform-canvas');
+  const waveformTime = event => {
+    const bounds = waveformCanvas.getBoundingClientRect();
+    const first = Number(state.visual?.start_seconds || 0);
+    const last = Number(state.visual?.end_seconds ?? state.detail.duration ?? 0);
+    return Math.max(first, Math.min(last, first + (event.clientX - bounds.left) / bounds.width * (last - first)));
+  };
+  waveformCanvas.addEventListener('pointerdown', event => {
+    if (!state.visual || !state.detail?.duration) return;
+    state.dragOrigin = {x: event.clientX, time: waveformTime(event)};
+    waveformCanvas.setPointerCapture(event.pointerId);
+  });
+  waveformCanvas.addEventListener('pointermove', event => {
+    if (!state.dragOrigin || Math.abs(event.clientX - state.dragOrigin.x) < 5) return;
+    state.dragRange = [state.dragOrigin.time, waveformTime(event)];
+    drawVisuals();
+  });
+  waveformCanvas.addEventListener('pointerup', event => {
+    if (!state.dragOrigin) return;
+    const moved = Math.abs(event.clientX - state.dragOrigin.x) >= 5;
+    const first = state.dragOrigin.time;
+    const last = waveformTime(event);
+    state.dragOrigin = null;
+    state.dragRange = null;
+    if (moved) {
+      const duration = Number(state.detail.duration || 0);
+      setMomentRange(Math.min(duration, Math.round(Math.min(first, last) * 100) / 100),
+        Math.min(duration, Math.round(Math.max(first, last) * 100) / 100));
+    } else {
+      state.rangePlayback = false;
+      player.currentTime = first;
+      drawVisuals();
+    }
+  });
+  waveformCanvas.addEventListener('pointercancel', () => { state.dragOrigin = null; state.dragRange = null; drawVisuals(); });
+  const setInputTime = side => {
+    const control = $(`#moment-${side}`);
+    const value = parseMomentTime(control.value);
+    if (value == null) { showToast('Zeit als Sek., Min:Sek. oder Std:Min:Sek. eingeben.'); control.blur(); updateMomentControls(); return; }
+    const duration = Number(state.detail.duration || 0);
+    const start = side === 'start' ? value : (state.rangeStart ?? Math.max(0, value - 10));
+    const end = side === 'end' ? value : (state.rangeEnd ?? Math.min(duration, value + 10));
+    control.blur();
+    if (!setMomentRange(start, end)) updateMomentControls();
+  };
+  const previewInputTime = side => {
+    const value = parseMomentTime($(`#moment-${side}`).value);
+    if (value == null) return;
+    const duration = Number(state.detail.duration || 0);
+    const start = side === 'start' ? value : (state.rangeStart ?? Math.max(0, value - 10));
+    const end = side === 'end' ? value : (state.rangeEnd ?? Math.min(duration, value + 10));
+    if (start >= 0 && end > start && end <= duration + 0.001) setMomentRange(start, end);
+  };
+  $('#moment-start').addEventListener('input', () => previewInputTime('start'));
+  $('#moment-end').addEventListener('input', () => previewInputTime('end'));
+  $('#moment-start').addEventListener('change', () => setInputTime('start'));
+  $('#moment-end').addEventListener('change', () => setInputTime('end'));
+  $('#moment-set-start').onclick = () => {
+    const start = player.currentTime;
+    setMomentRange(start, state.rangeEnd && state.rangeEnd > start ? state.rangeEnd : Math.min(Number(state.detail.duration || 0), start + 10));
+  };
+  $('#moment-set-end').onclick = () => {
+    const end = player.currentTime;
+    setMomentRange(state.rangeStart != null && state.rangeStart < end ? state.rangeStart : Math.max(0, end - 10), end);
+  };
+  $('#moment-play').onclick = playMoment;
+  $('#moment-loop').onchange = event => { state.loopSelection = event.target.checked; };
+  $('#moment-clip').onclick = () => {
+    if (hasMomentRange()) downloadMoment(`/api/recordings/${state.detail.id}/clip?${selectionParams()}`);
+  };
+  $('#transcript-format').onchange = event => { state.exportFormat = event.target.value; updateMomentControls(); };
+  $('#transcript-full-download').onclick = () => {
+    const format = $('#transcript-format').value;
+    downloadMoment(`/api/recordings/${state.detail.id}/transcript?${new URLSearchParams({format})}`);
+  };
+  $('#transcript-selection-download').onclick = () => {
+    if (!hasMomentRange()) return;
+    const params = selectionParams();
+    params.set('format', $('#transcript-format').value);
+    downloadMoment(`/api/recordings/${state.detail.id}/transcript?${params}`);
+  };
+  $('#moment-form').onsubmit = async event => {
+    event.preventDefault();
+    if (!hasMomentRange()) return;
+    const id = state.detail.id;
+    const editing = state.bookmarkEditingId;
+    const button = $('#moment-save');
+    button.disabled = true;
+    try {
+      await api(`/api/recordings/${id}/bookmarks${editing ? `/${editing}` : ''}`, {
+        method: editing ? 'PUT' : 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({start: state.rangeStart, end: state.rangeEnd, note: $('#moment-note').value}),
+      });
+      if (state.selectedId !== id) return;
+      state.bookmarkEditingId = null;
+      $('#moment-note').value = '';
+      showToast(editing ? 'Merkliste-Eintrag geändert' : 'Bereich gemerkt');
+      await refreshDetail();
+    } catch (error) { showToast(error.message); button.disabled = false; }
+  };
+  $('#moment-cancel-edit').onclick = () => {
+    state.bookmarkEditingId = null;
+    $('#moment-note').value = '';
+    updateMomentControls();
+  };
+  document.querySelectorAll('[data-bookmark-play]').forEach(button => button.onclick = () => {
+    const bookmark = state.detail.bookmarks.find(item => item.id === button.dataset.bookmarkPlay);
+    if (!bookmark || !setMomentRange(bookmark.start, bookmark.end)) return;
+    state.viewStart = Math.max(0, bookmark.start - 2);
+    if (!state.viewSeconds) state.viewSeconds = 30;
+    loadVisual();
+    playMoment();
+  });
+  document.querySelectorAll('[data-bookmark-edit]').forEach(button => button.onclick = () => {
+    const bookmark = state.detail.bookmarks.find(item => item.id === button.dataset.bookmarkEdit);
+    if (!bookmark || !setMomentRange(bookmark.start, bookmark.end)) return;
+    state.bookmarkEditingId = bookmark.id;
+    $('#moment-note').value = bookmark.note;
+    updateMomentControls();
+    $('#moment-note').focus();
+  });
+  document.querySelectorAll('[data-bookmark-delete]').forEach(button => button.onclick = async () => {
+    const id = state.detail.id;
+    const bookmarkId = button.dataset.bookmarkDelete;
+    if (!window.confirm('Diesen gemerkten Bereich löschen?')) return;
+    button.disabled = true;
+    try {
+      await api(`/api/recordings/${id}/bookmarks/${bookmarkId}`, {method: 'DELETE'});
+      if (state.selectedId !== id) return;
+      if (state.bookmarkEditingId === bookmarkId) state.bookmarkEditingId = null;
+      showToast('Bereich gelöscht');
+      await refreshDetail();
+    } catch (error) { button.disabled = false; showToast(error.message); }
+  });
+  document.querySelectorAll('[data-transcript-edit]').forEach(button => button.onclick = event => {
+    event.stopPropagation();
+    const index = Number(button.dataset.transcriptEdit);
+    state.transcriptEditingIndex = index;
+    state.transcriptDraft = getTranscript().segments[index]?.text || '';
+    renderDetail();
+    $('#transcript-edit-text')?.focus();
+  });
+  if ($('#transcript-edit-form')) {
+    $('#transcript-edit-text').oninput = event => { state.transcriptDraft = event.target.value; };
+    $('#transcript-edit-cancel').onclick = () => {
+      state.transcriptEditingIndex = null;
+      state.transcriptDraft = '';
+      renderDetail();
+    };
+    $('#transcript-edit-form').onsubmit = async event => {
+      event.preventDefault();
+      const id = state.detail.id;
+      const button = event.currentTarget.querySelector('[type=submit]');
+      button.disabled = true;
+      try {
+        await api(`/api/recordings/${id}/transcript/edit`, {
+          method: 'PUT', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({index: state.transcriptEditingIndex, text: state.transcriptDraft}),
+        });
+        if (state.selectedId !== id) return;
+        state.transcriptEditingIndex = null;
+        state.transcriptDraft = '';
+        showToast('Transkript korrigiert');
+        await refreshDetail();
+        await refreshList();
+      } catch (error) { button.disabled = false; showToast(error.message); }
+    };
+  }
+  document.querySelectorAll('.speaker-name-form').forEach(form => {
+    const label = form.dataset.speakerLabel;
+    const input = form.querySelector('input');
+    input.oninput = () => { state.speakerDrafts[label] = input.value; };
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const id = state.detail.id;
+      const button = form.querySelector('button');
+      button.disabled = true;
+      try {
+        await api(`/api/recordings/${id}/speaker-names`, {
+          method: 'PUT', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({label, name: input.value}),
+        });
+        if (state.selectedId !== id) return;
+        delete state.speakerDrafts[label];
+        showToast('Sprechername gespeichert');
+        await refreshDetail();
+      } catch (error) { button.disabled = false; showToast(error.message); }
+    };
   });
   document.querySelectorAll(".event-row[data-start], .transcript-segment[data-start], .chat-message[data-start]").forEach((row) => row.addEventListener("click", () => {
     const player = $("#audio-player");
     if (player) {
+      state.rangePlayback = false;
       player.currentTime = Number(row.dataset.start);
       state.viewStart = Math.max(0, player.currentTime-2);
       if (!state.viewSeconds) state.viewSeconds = 30;
@@ -583,7 +1133,7 @@ function bindDetailEvents() {
   }));
   document.querySelectorAll(".result-button[data-analyzer-id]").forEach((btn) => btn.addEventListener("click", () => {
     const analyzerId = btn.dataset.analyzerId;
-    const result = getResult(analyzerId);
+    const result = analyzerId === 'whisper_cpp' ? getTranscript() : getResult(analyzerId);
     if (result) showModal(analyzerId, result);
   }));
 }
@@ -626,10 +1176,144 @@ function setupCanvas(canvas) {
   return { ctx, width: bounds.width, height: bounds.height };
 }
 
+function soundHeatmapView() {
+  const duration = Number(state.detail?.duration || 0);
+  const first = state.viewSeconds ? Math.max(0, Math.min(state.viewStart, Math.max(0, duration - state.viewSeconds))) : 0;
+  const last = state.viewSeconds ? Math.min(duration, first + state.viewSeconds) : duration;
+  return {first, last: Math.max(first + 0.001, last)};
+}
+
+function soundHeatmapPoint(canvas, event) {
+  const yamnet = getResult('yamnet') || {};
+  const rows = getYamnetSummary(yamnet).filter(row => row.class_index != null)
+    .sort((a, b) => b.active_seconds - a.active_seconds || b.hit_count - a.hit_count).slice(0, 30);
+  const bounds = canvas.getBoundingClientRect();
+  const x = event.clientX - bounds.left;
+  const y = event.clientY - bounds.top;
+  const left = 158, right = 14, top = 24, bottom = 30;
+  const plotWidth = Math.max(1, bounds.width - left - right);
+  const rowHeight = 20;
+  const rowIndex = Math.floor((y - top) / rowHeight);
+  if (x < left || x > bounds.width - right || rowIndex < 0 || rowIndex >= rows.length) return null;
+  const view = soundHeatmapView();
+  return {time: view.first + (x - left) / plotWidth * (view.last - view.first), row: rows[rowIndex]};
+}
+
+function nearestSoundFrame(yamnet, time, classIndex) {
+  const frames = yamnet.frame_hits || [];
+  let low = 0, high = frames.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (Number(frames[middle][0]) < time) low = middle + 1;
+    else high = middle;
+  }
+  let closest = null;
+  for (const index of [low - 1, low]) {
+    if (index < 0 || index >= frames.length) continue;
+    const distance = Math.abs(Number(frames[index][0]) + Number(yamnet.frame_duration_seconds || 0.96) / 2 - time);
+    if (!closest || distance < closest.distance) closest = {frame: frames[index], distance};
+  }
+  if (!closest || closest.distance > Number(yamnet.frame_hop_seconds || 0.48) * 0.65) return null;
+  return closest.frame[1].find(hit => Number(hit[0]) === Number(classIndex));
+}
+
+function drawSoundHeatmap() {
+  const canvas = $('#sound-heatmap');
+  const yamnet = getResult('yamnet') || {};
+  if (!canvas || !state.detail) return;
+  const rows = getYamnetSummary(yamnet).filter(row => row.class_index != null)
+    .sort((a, b) => b.active_seconds - a.active_seconds || b.hit_count - a.hit_count).slice(0, 30);
+  const rowHeight = 20;
+  canvas.style.height = Math.max(150, 24 + rows.length * rowHeight + 30) + 'px';
+  const {ctx, width, height} = setupCanvas(canvas);
+  const left = 158, right = 14, top = 24, bottom = 30;
+  const plotWidth = Math.max(1, width - left - right);
+  const plotHeight = Math.max(1, height - top - bottom);
+  const view = soundHeatmapView();
+  const span = view.last - view.first;
+  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = '#0d141a';
+  ctx.fillRect(0, 0, width, height);
+  if (!rows.length) {
+    ctx.fillStyle = '#8fa0a9';
+    ctx.font = '11px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText('Keine Top-5-Treffer über dem Schwellenwert', left, top + 12);
+  }
+  ctx.font = '10px system-ui, sans-serif';
+  rows.forEach((row, index) => {
+    const y = top + index * rowHeight;
+    ctx.fillStyle = row.label === state.selectedSoundLabel ? 'rgba(184,248,106,0.11)' :
+      (index % 2 ? 'rgba(255,255,255,0.018)' : 'rgba(255,255,255,0.035)');
+    ctx.fillRect(left, y, plotWidth, rowHeight);
+    ctx.fillStyle = row.label === state.selectedSoundLabel ? '#b8f86a' : '#aab8bf';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    let label = row.label;
+    while (label.length > 3 && ctx.measureText(label).width > left - 18) label = label.slice(0, -4) + '…';
+    ctx.fillText(label, left - 10, y + rowHeight / 2);
+    ctx.strokeStyle = 'rgba(213,227,234,0.045)';
+    ctx.beginPath(); ctx.moveTo(left, y + rowHeight + 0.5); ctx.lineTo(width - right, y + rowHeight + 0.5); ctx.stroke();
+  });
+  const buckets = rows.map(() => new Float32Array(Math.max(1, Math.ceil(plotWidth))));
+  const rowByClass = new Map(rows.map((row, index) => [Number(row.class_index), index]));
+  const hop = Number(yamnet.frame_hop_seconds || 0.48);
+  for (const frame of yamnet.frame_hits || []) {
+    const frameStart = Number(frame[0]);
+    const frameEnd = frameStart + hop;
+    if (frameEnd <= view.first || frameStart >= view.last) continue;
+    const xStart = Math.max(0, Math.floor((frameStart - view.first) / span * plotWidth));
+    const xEnd = Math.min(buckets[0]?.length || 1,
+      Math.max(xStart + 1, Math.ceil((frameEnd - view.first) / span * plotWidth)));
+    for (const hit of frame[1]) {
+      const rowIndex = rowByClass.get(Number(hit[0]));
+      if (rowIndex == null) continue;
+      for (let x = xStart; x < xEnd; x++) {
+        buckets[rowIndex][x] = Math.max(buckets[rowIndex][x], Number(hit[1]));
+      }
+    }
+  }
+  rows.forEach((row, rowIndex) => {
+    const hue = Math.round(rowIndex * 360 / Math.max(rows.length, 1));
+    const y = top + rowIndex * rowHeight + 3;
+    for (let x = 0; x < buckets[rowIndex].length; x++) {
+      const probability = buckets[rowIndex][x];
+      if (!probability) continue;
+      const alpha = Math.min(0.92, 0.12 + probability * 0.86);
+      ctx.fillStyle = 'hsla(' + hue + ', 78%, 58%, ' + alpha + ')';
+      ctx.fillRect(left + x, y, 1.35, rowHeight - 6);
+    }
+  });
+  const tickCount = 6;
+  ctx.font = '9px system-ui, sans-serif';
+  ctx.fillStyle = '#71838d';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  for (let index = 0; index < tickCount; index++) {
+    const ratio = index / (tickCount - 1);
+    const x = left + ratio * plotWidth;
+    const time = view.first + ratio * span;
+    ctx.strokeStyle = 'rgba(213,227,234,0.11)';
+    ctx.beginPath(); ctx.moveTo(x + 0.5, top); ctx.lineTo(x + 0.5, top + plotHeight); ctx.stroke();
+    ctx.fillText(formatDuration(time), x, top + rows.length * rowHeight + 7);
+  }
+  const player = $('#audio-player');
+  if (player && player.currentTime >= view.first && player.currentTime <= view.last) {
+    const x = left + (player.currentTime - view.first) / span * plotWidth;
+    ctx.strokeStyle = '#f2bd70';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, top + rows.length * rowHeight); ctx.stroke();
+  }
+  canvas.dataset.viewFirst = String(view.first);
+  canvas.dataset.viewLast = String(view.last);
+}
+
 function drawVisuals() {
   const waveformCanvas = $("#waveform-canvas");
   const spectrogramCanvas = $("#spectrogram-canvas");
   if (!waveformCanvas || !spectrogramCanvas || !state.detail) return;
+  drawSoundHeatmap();
   const waveform = state.visual || {};
   const vad = getResult("vad_silero") || getResult("vad_energy") || {};
   const { ctx, width, height } = setupCanvas(waveformCanvas);
@@ -646,6 +1330,20 @@ function drawVisuals() {
     ctx.fillStyle = "rgba(184,248,106,0.12)";
     ctx.fillRect(x, 0, Math.max(w, 2), height);
   });
+  const selected = state.dragRange || (hasMomentRange() ? [state.rangeStart, state.rangeEnd] : null);
+  if (selected) {
+    const first = Math.max(viewStart, Math.min(...selected));
+    const last = Math.min(viewStart + duration, Math.max(...selected));
+    if (last > first) {
+      const left = (first - viewStart) / duration * width;
+      const right = (last - viewStart) / duration * width;
+      ctx.fillStyle = 'rgba(133, 200, 255, 0.18)';
+      ctx.fillRect(left, 0, right - left, height);
+      ctx.strokeStyle = '#85c8ff';
+      ctx.lineWidth = 2;
+      for (const x of [left, right]) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke(); }
+    }
+  }
   const bins = waveform.waveform || [];
   if (bins.length) {
     const center = height / 2;
